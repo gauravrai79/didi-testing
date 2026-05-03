@@ -23,40 +23,54 @@ const SCENARIOS: Record<string, Scenario> = {
     label: 'Doctor Visit',
     didiRole: 'a friendly doctor at a small neighbourhood clinic',
     meeraGoal: 'describe your symptoms (headache and fever for 2 days) and get medical advice',
-    context: 'Meera has had a headache and fever for 2 days. She visits a doctor at a clinic.',
+    context: '{{name}} has had a headache and fever for 2 days. She visits a doctor at a clinic.',
   },
   parent_teacher: {
     id: 'parent_teacher',
     label: 'Parent-Teacher Meeting',
     didiRole: "a primary school class teacher during a parent-teacher meeting",
     meeraGoal: "ask about your child's progress and understand what help they need at home",
-    context: "Meera is a parent at a school meeting to discuss her child's academic performance.",
+    context: "{{name}} is a parent at a school meeting to discuss her child's academic performance.",
   },
   bank_visit: {
     id: 'bank_visit',
     label: 'Bank Visit',
     didiRole: 'a helpful bank customer service employee',
     meeraGoal: 'open a savings account and ask about the required documents',
-    context: 'Meera wants to open a savings account at a bank for the first time.',
+    context: '{{name}} wants to open a savings account at a bank for the first time.',
   },
   job_interview: {
     id: 'job_interview',
     label: 'Job Interview',
-    didiRole: 'a friendly HR manager interviewing for a data entry position',
-    meeraGoal: 'introduce yourself and answer basic interview questions in English',
-    context: 'Meera is attending her first job interview for a data entry position.',
+    didiRole: 'a friendly hiring manager interviewing a candidate for an entry-level office role',
+    meeraGoal: 'introduce yourself, share your strengths, and answer basic interview questions in English',
+    context: '{{name}} is attending a job interview for an office position. The role is generic — let her tell you what kind of work she does or wants to do.',
   },
   daily_shopping: {
     id: 'daily_shopping',
     label: 'Daily Shopping',
     didiRole: 'a shopkeeper at a busy general store',
     meeraGoal: 'ask for items, inquire about prices, and complete a purchase in English',
-    context: 'Meera is buying groceries and household items at a general store.',
+    context: '{{name}} is buying groceries and household items at a general store.',
   },
 };
 
 const SCENARIO_IDS = Object.keys(SCENARIOS);
 const MAX_TURNS = 8;
+
+// Bias scenario selection by user's stated motivation. Falls back to random.
+function pickScenario(motivation: string): string {
+  // 1 = Job ke liye, 2 = Bachon ke liye, 3 = Confidence, 4 = Other
+  const preferred: Record<string, string> = {
+    '1': 'job_interview',
+    '2': 'parent_teacher',
+    '3': 'doctor_visit',
+    '4': 'daily_shopping',
+  };
+  const m = motivation?.trim();
+  if (m && preferred[m] && Math.random() < 0.7) return preferred[m];
+  return SCENARIO_IDS[Math.floor(Math.random() * SCENARIO_IDS.length)];
+}
 
 function loadPrompt(name: string, vars: Record<string, string>): { system: string; user: string } {
   const xml = fs.readFileSync(path.join(__dirname, '../../prompts', `${name}.xml`), 'utf8');
@@ -69,18 +83,18 @@ function loadPrompt(name: string, vars: Record<string, string>): { system: strin
   return { system, user };
 }
 
-function formatHistory(turns: ITurn[]): string {
+function formatHistory(turns: ITurn[], userName: string): string {
   if (turns.length === 0) return '(conversation just started)';
   const recent = turns.slice(-12);
   const lines: string[] = [];
   for (const t of recent) {
-    lines.push(`${t.role === 'user' ? 'Meera' : 'Didi'}: ${t.text}`);
+    lines.push(`${t.role === 'user' ? userName : 'Didi'}: ${t.text}`);
   }
   return lines.join('\n');
 }
 
 export async function startRoleplay(user: IUser, state: IUserState): Promise<void> {
-  const scenarioId = SCENARIO_IDS[Math.floor(Math.random() * SCENARIO_IDS.length)];
+  const scenarioId = pickScenario(user.motivation);
   const scenario = SCENARIOS[scenarioId];
 
   const { system, user: userMsg } = loadPrompt('roleplay-init', {
@@ -89,8 +103,8 @@ export async function startRoleplay(user: IUser, state: IUserState): Promise<voi
     l1_language: user.l1Language,
     mode: state.mode,
     didi_role: scenario.didiRole,
-    meera_goal: scenario.meeraGoal,
-    scenario_context: scenario.context,
+    meera_goal: scenario.meeraGoal.split('{{name}}').join(user.name),
+    scenario_context: scenario.context.split('{{name}}').join(user.name),
   });
 
   const xml = await callLLM({
@@ -165,7 +179,7 @@ export async function handleRoleplay(user: IUser, state: IUserState, message: st
   const data = state.data as Record<string, unknown>;
   const scenarioId = (data.scenario as string) ?? 'doctor_visit';
   const scenario = SCENARIOS[scenarioId] ?? SCENARIOS['doctor_visit'];
-  const history = formatHistory(state.turns);
+  const history = formatHistory(state.turns, user.name);
 
   const { system, user: userMsg } = loadPrompt('roleplay-turn', {
     cefr_level: user.cefrLevel,
@@ -173,8 +187,8 @@ export async function handleRoleplay(user: IUser, state: IUserState, message: st
     l1_language: user.l1Language,
     mode: state.mode,
     didi_role: scenario.didiRole,
-    meera_goal: scenario.meeraGoal,
-    scenario_context: scenario.context,
+    meera_goal: scenario.meeraGoal.split('{{name}}').join(user.name),
+    scenario_context: scenario.context.split('{{name}}').join(user.name),
     conversation_history: history,
     user_message: text,
   });
@@ -222,7 +236,7 @@ export async function handleRoleplay(user: IUser, state: IUserState, message: st
 }
 
 async function doDebrief(user: IUser, state: IUserState, scenario: Scenario, totalXp: number): Promise<void> {
-  const history = formatHistory(state.turns);
+  const history = formatHistory(state.turns, user.name);
 
   const { system, user: userMsg } = loadPrompt('debrief', {
     cefr_level: user.cefrLevel,

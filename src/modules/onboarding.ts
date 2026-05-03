@@ -1,6 +1,7 @@
 import { IUser, User } from '../models/User';
 import { IUserState, UserState } from '../models/UserState';
 import { sendText } from '../services/whatsapp';
+import { parseOption } from '../utils/parseOption';
 
 const QUIZ: Array<{ text: string; correct: string }> = [
   {
@@ -50,6 +51,7 @@ function assignCefr(correctCount: number): 'A1' | 'A2' | 'B1' {
   return 'B1';
 }
 
+
 async function saveState(
   state: IUserState,
   updates: Partial<Pick<IUserState, 'awaiting' | 'step' | 'module' | 'data'>>
@@ -90,6 +92,7 @@ export async function handleOnboarding(
 
   if (state.awaiting === 'motivation') {
     const data = { ...(state.data as Record<string, unknown>), motivation: text };
+    await User.updateOne({ _id: user._id }, { motivation: text });
     await saveState(state, { awaiting: 'self_level', data });
 
     const lower = text.toLowerCase();
@@ -107,11 +110,35 @@ export async function handleOnboarding(
   }
 
   if (state.awaiting === 'self_level') {
-    const isOption = ['1', '2', '3'].includes(text);
-    const ack = isOption
+    const parsed = parseOption(text);
+    const newDataBase = { ...(state.data as object), selfLevel: text };
+
+    // Self-rated beginners and confident users skip the quiz — saves their time and ours.
+    // Only "Thodi bahut aati hai" (option 2) needs the quiz to differentiate A1 vs A2.
+    if (parsed === '1') {
+      await User.updateOne({ _id: user._id }, { cefrLevel: 'A1' });
+      await saveState(state, { awaiting: 'lesson_time', data: newDataBase });
+      await sendText(
+        user.phoneNumber,
+        `Theek hai, hum bilkul shuruat se chalenge. 💕 Aap *A1* level se start karenge.\n\nAb ek baat aur — aap subah kitne baje ka lesson lena chahti hain?\n\n1) 7 baje\n2) 8 baje\n3) 9 baje\n4) 10 baje`
+      );
+      return;
+    }
+    if (parsed === '3') {
+      await User.updateOne({ _id: user._id }, { cefrLevel: 'B1' });
+      await saveState(state, { awaiting: 'lesson_time', data: newDataBase });
+      await sendText(
+        user.phoneNumber,
+        `Bahut achha! 🎯 Aapko *B1* level par rakh rahi hoon — agar lessons easy lage to hum upgrade kar denge.\n\nAb ek baat aur — aap subah kitne baje ka lesson lena chahti hain?\n\n1) 7 baje\n2) 8 baje\n3) 9 baje\n4) 10 baje`
+      );
+      return;
+    }
+
+    // Option 2 or free-form → take the quiz to place precisely
+    const ack = parsed === '2'
       ? `Theek hai, samajh gayi. 😊`
       : `Koi baat nahi! Quiz se hum khud pata laga lenge. 😊`;
-    await saveState(state, { awaiting: 'quiz', step: 0, data: { ...(state.data as object), selfLevel: text } });
+    await saveState(state, { awaiting: 'quiz', step: 0, data: newDataBase });
     await sendText(
       user.phoneNumber,
       `${ack} Ab main 8 simple questions puchungi — yeh sirf aapka level samajhne ke liye hai, score nahi hoga. Relaxed rehen!\n\n${QUIZ[0].text}`
@@ -121,40 +148,72 @@ export async function handleOnboarding(
 
   if (state.awaiting === 'quiz') {
     const idx = state.step;
+    const data = state.data as Record<string, unknown>;
+    const parsed = parseOption(text);
 
-    if (!['1', '2', '3', '4'].includes(text)) {
-      await sendText(user.phoneNumber, `Sirf 1, 2, 3 ya 4 type karein 😊\n\n${QUIZ[idx].text}`);
+    if (!parsed) {
+      const invalidCount = ((data.quizInvalidCount as number) ?? 0) + 1;
+      await saveState(state, { data: { ...data, quizInvalidCount: invalidCount } });
+
+      if (invalidCount >= 3) {
+        // Auto-skip with random plausible answer to avoid infinite loop
+        const skippedAnswer = String(Math.floor(Math.random() * 4) + 1);
+        await sendText(user.phoneNumber, `Koi baat nahi! Yeh question chhod dete hain. Aage badhte hain. 💕`);
+        // fall through to record skipped answer
+        const answers: string[] = Array.isArray(data.quizAnswers) ? [...(data.quizAnswers as string[])] : [];
+        answers.push(skippedAnswer);
+        const advanceData = { ...data, quizAnswers: answers, quizInvalidCount: 0 };
+        if (idx < QUIZ.length - 1) {
+          await saveState(state, { step: idx + 1, data: advanceData });
+          await sendText(user.phoneNumber, QUIZ[idx + 1].text);
+        } else {
+          await finishQuiz(user, state, answers, advanceData);
+        }
+        return;
+      }
+      const hint = invalidCount === 1
+        ? `Sirf 1, 2, 3 ya 4 type karein 😊\n\n${QUIZ[idx].text}`
+        : `Koi pareshani hai? Sirf option ka number type karein — 1, 2, 3 ya 4. Agar samajh nahi aaya, type *stop* karein break ke liye. 💕\n\n${QUIZ[idx].text}`;
+      await sendText(user.phoneNumber, hint);
       return;
     }
 
-    const data = state.data as Record<string, unknown>;
     const answers: string[] = Array.isArray(data.quizAnswers) ? [...(data.quizAnswers as string[])] : [];
-    answers.push(text);
-    const newData = { ...data, quizAnswers: answers };
+    answers.push(parsed);
+    const newData = { ...data, quizAnswers: answers, quizInvalidCount: 0 };
 
     if (idx < QUIZ.length - 1) {
       // More questions remaining
       await saveState(state, { step: idx + 1, data: newData });
       await sendText(user.phoneNumber, QUIZ[idx + 1].text);
     } else {
-      // Quiz complete — evaluate
-      const correctCount = answers.filter((ans, i) => ans === QUIZ[i].correct).length;
-      const cefrLevel = assignCefr(correctCount);
-
-      await User.updateOne({ _id: user._id }, { cefrLevel });
-      await saveState(state, { awaiting: 'lesson_time', data: newData });
-      await sendText(
-        user.phoneNumber,
-        `Shukriya! 🙏 Aap *${cefrLevel}* level par hain — ek achhi shuruat!\n\nAb ek baat aur — aap subah kitne baje ka lesson lena chahti hain?\n\n1) 7 baje\n2) 8 baje\n3) 9 baje\n4) 10 baje`
-      );
+      await finishQuiz(user, state, answers, newData);
     }
     return;
   }
 
   if (state.awaiting === 'lesson_time') {
-    const hour = LESSON_HOUR_MAP[text];
+    const data = state.data as Record<string, unknown>;
+    const parsedTime = parseOption(text);
+    const hour = parsedTime ? LESSON_HOUR_MAP[parsedTime] : undefined;
     if (!hour) {
-      await sendText(user.phoneNumber, `Sirf 1, 2, 3 ya 4 type karein 😊\n\n1) 7 baje\n2) 8 baje\n3) 9 baje\n4) 10 baje`);
+      const invalidCount = ((data.lessonTimeInvalidCount as number) ?? 0) + 1;
+      await saveState(state, { data: { ...data, lessonTimeInvalidCount: invalidCount } });
+
+      if (invalidCount >= 3) {
+        // Auto-default to 8am after enough failed attempts
+        await User.updateOne({ _id: user._id }, { lessonHour: 8, onboardedAt: new Date() });
+        await saveState(state, { module: 'idle', awaiting: '', step: 0, data: {} });
+        await sendText(
+          user.phoneNumber,
+          `Koi baat nahi! Default time set kar diya — kal subah 8 baje aapka pehla lesson aayega. Agar time badalna ho to baad mein bata dena. 💕\n\nMilenge! 💪`
+        );
+        return;
+      }
+      const hint = invalidCount === 1
+        ? `Sirf 1, 2, 3 ya 4 type karein 😊\n\n1) 7 baje\n2) 8 baje\n3) 9 baje\n4) 10 baje`
+        : `Sirf number choose karein:\n\n1) 7 baje\n2) 8 baje\n3) 9 baje\n4) 10 baje\n\n(Agar break chahiye, type *stop*)`;
+      await sendText(user.phoneNumber, hint);
       return;
     }
 
@@ -165,4 +224,21 @@ export async function handleOnboarding(
       `Bahut achha ${user.name}! 🎉\n\nAap bilkul ready hain. Kal subah ${hour} baje aapka pehla lesson aayega.\n\nMilenge! 💪`
     );
   }
+}
+
+async function finishQuiz(
+  user: IUser,
+  state: IUserState,
+  answers: string[],
+  data: Record<string, unknown>,
+): Promise<void> {
+  const correctCount = answers.filter((ans, i) => ans === QUIZ[i].correct).length;
+  const cefrLevel = assignCefr(correctCount);
+
+  await User.updateOne({ _id: user._id }, { cefrLevel });
+  await saveState(state, { awaiting: 'lesson_time', data });
+  await sendText(
+    user.phoneNumber,
+    `Shukriya! 🙏 Aap *${cefrLevel}* level par hain — ek achhi shuruat!\n\nAb ek baat aur — aap subah kitne baje ka lesson lena chahti hain?\n\n1) 7 baje\n2) 8 baje\n3) 9 baje\n4) 10 baje`
+  );
 }

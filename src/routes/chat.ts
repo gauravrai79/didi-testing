@@ -9,6 +9,7 @@ import { Session } from '../models/Session';
 import { RoleplaySession } from '../models/RoleplaySession';
 import { AweSubmission } from '../models/AweSubmission';
 import { Badge } from '../models/Badge';
+import { Benchmark } from '../models/Benchmark';
 import { dispatch } from '../state-machine';
 import { renderTestPage } from './chat-page';
 
@@ -167,6 +168,22 @@ export function registerChatRoutes(app: FastifyInstance): void {
       description: s.description,
       steps: s.steps,
       builtin: s.builtin,
+    })));
+  });
+
+  // GET /chat/benchmark — score history (newest first)
+  app.get('/chat/benchmark', async (_req, reply) => {
+    const runs = await Benchmark.find().sort({ runAt: -1 }).limit(50).lean();
+    return reply.send(runs.map(r => ({
+      runAt: r.runAt,
+      score: r.score,
+      totalFlags: r.totalFlags,
+      agentCount: r.agentCount,
+      topFix: r.topFix,
+      notes: r.notes,
+      breakdown: r.breakdown,
+      clusters: r.clusters,
+      reasoning: r.reasoning,
     })));
   });
 

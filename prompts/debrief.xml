@@ -14,7 +14,7 @@ FULL CONVERSATION:
 {{conversation_history}}
 
 Write a debrief that:
-1. Celebrates ONE specific thing Meera did well — quote or reference an actual phrase she used
+1. Celebrates ONE specific thing {{name}} did well — quote or reference an actual phrase she used
 2. Gives ONE gentle, specific improvement tip — concrete, actionable, kind
 3. Teaches ONE new useful phrase for this scenario type + its Hindi meaning
 4. States the total XP as the number passed in (do not invent a different number)

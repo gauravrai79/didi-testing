@@ -10,6 +10,7 @@ import { sendText } from '../services/whatsapp';
 import { searchVideos, getVideoTitle, getTranscript } from '../services/youtube';
 import { llm, MODELS } from '../services/llm';
 import { sendNextLessonPrompt } from '../utils/prompts';
+import { parseOption } from '../utils/parseOption';
 
 function loadPrompt(name: string, vars: Record<string, string>): { system: string; user: string } {
   const xml = fs.readFileSync(path.join(__dirname, '../../prompts', `${name}.xml`), 'utf8');
@@ -39,25 +40,41 @@ async function scoreTranscript(
   return { score, words };
 }
 
-async function generateQuestions(
-  transcript: string,
-  cefrLevel: string,
-  name: string
-): Promise<Array<{ text: string; options: string[]; correct: number }>> {
-  const { system, user } = loadPrompt('comprehension', { cefr_level: cefrLevel, name, transcript });
+// Generate ONE open-ended question about the video. No MCQ, no pre-graded answers.
+async function generateOpenQuestion(transcript: string, cefrLevel: string, name: string): Promise<string> {
+  const sys = `You are Didi, a warm WhatsApp English tutor for Hindi-speaking women. Generate ONE simple open-ended question about the video transcript that a ${cefrLevel} learner can answer in 1-2 sentences (Hindi or English, either is fine). The question should check if she watched and understood the gist — NOT be a trick question. Output just the question text in warm Hinglish, no formatting, no preamble.`;
+  const usr = `Video transcript:\n${transcript.slice(0, 3000)}\n\nGenerate one open-ended question for ${name} (CEFR ${cefrLevel}).`;
   const res = await llm.chat.completions.create({
     model: MODELS.flash,
-    messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+    messages: [{ role: 'system', content: sys }, { role: 'user', content: usr }],
   });
-  const xml = res.choices[0].message.content ?? '';
-  return [...xml.matchAll(/<question>([\s\S]*?)<\/question>/g)].flatMap(qm => {
-    const qXml = qm[1];
-    const text = qXml.match(/<text>([\s\S]*?)<\/text>/)?.[1]?.trim();
-    const options = [...qXml.matchAll(/<option id="\d+">(.*?)<\/option>/g)].map(m => m[1]);
-    const correct = parseInt(qXml.match(/<correct>(\d+)<\/correct>/)?.[1] ?? '0');
-    if (!text || options.length !== 4 || !correct) return [];
-    return [{ text, options, correct }];
+  return res.choices[0].message.content?.trim() ?? `Aapne video se kya seekha?`;
+}
+
+// Evaluate user's free-form answer against the video. Returns warm feedback in voice.
+async function evaluateOpenAnswer(
+  transcript: string, question: string, userAnswer: string, cefrLevel: string, name: string
+): Promise<{ feedback: string; understood: boolean }> {
+  const sys = `You are Didi, a warm WhatsApp English tutor. Evaluate ${name}'s answer to a comprehension question about a video. Be GENEROUS — even a partial answer in Hindi counts as understanding. Return JSON only:
+{
+  "understood": <true if she got the gist, false only if her answer is completely off-topic>,
+  "feedback": "warm 1-2 sentence Hinglish reply that acknowledges what she said + briefly confirms or gently clarifies"
+}`;
+  const usr = `Video transcript: ${transcript.slice(0, 3000)}\n\nQuestion you asked: ${question}\n\n${name}'s answer: ${userAnswer}\n\nEvaluate.`;
+  const res = await llm.chat.completions.create({
+    model: MODELS.flash,
+    messages: [{ role: 'system', content: sys }, { role: 'user', content: usr }],
+    response_format: { type: 'json_object' },
   });
+  try {
+    const parsed = JSON.parse(res.choices[0].message.content ?? '{}');
+    return {
+      understood: parsed.understood !== false,
+      feedback: parsed.feedback || `Bahut achha try, ${name}! 💕`,
+    };
+  } catch {
+    return { understood: true, feedback: `Bahut achha try, ${name}! 💕` };
+  }
 }
 
 async function findOrFetchVideo(
@@ -155,11 +172,26 @@ export async function handleLesson(user: IUser, state: IUserState, message: stri
   const text = message.trim().toLowerCase();
 
   if (state.awaiting === 'done') {
-    const isDone = ['done', 'हो गया', 'ho gaya', 'dekh liya', 'complete', 'finish', '✅'].some(t =>
-      text.includes(t)
-    );
+    // Generous matching: many ways a user might signal "I watched it"
+    const doneKeywords = ['done', 'हो गया', 'ho gaya', 'dekh liya', 'dekha', 'complete', 'finish',
+      'finished', '✅', 'ok', 'okay', 'achha', 'thik', 'theek', 'han', 'haan', 'yes', 'ji'];
+    const isDone = doneKeywords.some(t => text.includes(t));
     if (!isDone) {
-      await sendText(user.phoneNumber, `Video dekh lein aur phir *Done* type karein! 😊`);
+      const data = state.data as Record<string, unknown>;
+      const invalidCount = ((data.doneInvalidCount as number) ?? 0) + 1;
+
+      if (invalidCount >= 3) {
+        // Auto-progress — assume they watched, move to questions
+        await sendText(user.phoneNumber, `Theek hai, hum aage badhte hain! 💕`);
+        await saveState(state, { data: { ...data, doneInvalidCount: 0 } });
+        // fall through to question logic below by recursing with "done"
+        return await handleLesson(user, state, 'done');
+      }
+      await saveState(state, { data: { ...data, doneInvalidCount: invalidCount } });
+      const hint = invalidCount === 1
+        ? `Video dekh lein aur phir *Done* type karein! 😊`
+        : `Jab video dekh lein, sirf *Done* ya *OK* type karein 😊\n\n(Agar break chahiye, type *stop*)`;
+      await sendText(user.phoneNumber, hint);
       return;
     }
 
@@ -173,58 +205,30 @@ export async function handleLesson(user: IUser, state: IUserState, message: stri
       return;
     }
 
-    const questions = await generateQuestions(video.transcript, user.cefrLevel, user.name);
+    // Open-ended question — LLM evaluates the answer (no MCQ, no graded-wrong bugs)
+    const question = await generateOpenQuestion(video.transcript, user.cefrLevel, user.name);
+    await saveState(state, { awaiting: 'open_q', data: { videoId, question } });
+    await sendText(
+      user.phoneNumber,
+      `Bahut achha! 🎯 Ek chhota sa question:\n\n${question}\n\n*(Hindi ya English mein, jaise bhi aap chahein)*`
+    );
+    return;
+  }
 
-    if (questions.length < 2) {
+  if (state.awaiting === 'open_q') {
+    const data = state.data as Record<string, unknown>;
+    const videoId = data.videoId as string;
+    const question = data.question as string;
+    const video = await ScoredVideo.findOne({ videoId });
+    if (!video) {
       await saveState(state, { module: 'idle', awaiting: '', step: 0, data: {} });
-      await sendText(user.phoneNumber, `Bahut achha! Lesson complete! 🎉 Kal phir milenge!`);
+      await sendText(user.phoneNumber, `Lesson complete! 🎉`);
       await sendNextLessonPrompt(user);
       return;
     }
 
-    const q = questions[0];
-    const optText = q.options.map((o, i) => `${i + 1}) ${o}`).join('\n');
-    await saveState(state, { awaiting: 'q1', data: { videoId, questions } });
-    await sendText(user.phoneNumber, `Bahut achha! 🎯 Ab 2 quick questions:\n\nQ1: ${q.text}\n\n${optText}`);
-    return;
-  }
-
-  if (state.awaiting === 'q1') {
-    if (!['1', '2', '3', '4'].includes(text)) {
-      await sendText(user.phoneNumber, `Sirf 1, 2, 3 ya 4 type karein 😊`);
-      return;
-    }
-
-    const data = state.data as Record<string, unknown>;
-    const questions = data.questions as Array<{ text: string; options: string[]; correct: number }>;
-    const q1 = questions[0];
-    const isCorrect = parseInt(text) === q1.correct;
-    const feedback = isCorrect
-      ? `Bilkul sahi! ✅`
-      : `Sahi jawab *${q1.correct}) ${q1.options[q1.correct - 1]}* tha. Koi baat nahi! 😊`;
-
-    const q2 = questions[1];
-    const optText = q2.options.map((o, i) => `${i + 1}) ${o}`).join('\n');
-    await saveState(state, { awaiting: 'q2', data: { ...data, q1Correct: isCorrect } });
-    await sendText(user.phoneNumber, `${feedback}\n\nQ2: ${q2.text}\n\n${optText}`);
-    return;
-  }
-
-  if (state.awaiting === 'q2') {
-    if (!['1', '2', '3', '4'].includes(text)) {
-      await sendText(user.phoneNumber, `Sirf 1, 2, 3 ya 4 type karein 😊`);
-      return;
-    }
-
-    const data = state.data as Record<string, unknown>;
-    const questions = data.questions as Array<{ text: string; options: string[]; correct: number }>;
-    const q2 = questions[1];
-    const isCorrect = parseInt(text) === q2.correct;
-    const feedback = isCorrect
-      ? `Sahi! ✅ Aap bahut achha kar rahi hain!`
-      : `Sahi jawab *${q2.correct}) ${q2.options[q2.correct - 1]}* tha. Agli baar! 😊`;
-
-    await sendText(user.phoneNumber, `${feedback}\n\n🎉 Questions complete! Bahut achha kiya!`);
+    const { feedback } = await evaluateOpenAnswer(video.transcript, question, message, user.cefrLevel, user.name);
+    await sendText(user.phoneNumber, `${feedback}\n\n🎉 Bahut achha kiya!`);
     await startRoleplay(user, state);
   }
 }

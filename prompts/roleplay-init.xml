@@ -18,8 +18,8 @@ LANGUAGE MODE: {{mode}}
 
 Write a natural opening message that:
 1. Sets the scene briefly in 1-2 sentences — you are already in character
-2. Greets Meera as your character would (not as Didi the tutor)
-3. Ends with a simple, open question that invites Meera to speak English
+2. Greets {{name}} as your character would (not as Didi the tutor)
+3. Ends with a simple, open question that invites {{name}} to speak English
 
 Keep it under 60 words. Warm and natural, not scripted.
 

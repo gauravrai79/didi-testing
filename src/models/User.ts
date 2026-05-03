@@ -12,6 +12,8 @@ export interface IUser extends Document {
   lessonScoreThreshold: number;
   paused: boolean;
   seenVideoIds: string[];
+  motivation: string;
+  selfLevel: string;
   onboardedAt?: Date;
   lastActiveAt?: Date;
 }
@@ -28,6 +30,8 @@ const UserSchema = new Schema<IUser>({
   lessonScoreThreshold:   { type: Number, default: 70 },
   paused:         { type: Boolean, default: false },
   seenVideoIds:   { type: [String], default: [] },
+  motivation:     { type: String, default: '' },
+  selfLevel:      { type: String, default: '' },
   onboardedAt:    { type: Date },
   lastActiveAt:   { type: Date },
 }, { timestamps: true });
